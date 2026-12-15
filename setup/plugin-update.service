@@ -1,0 +1,11 @@
+[Unit]
+Description=Actualiza el plugin live-sport-plugin desde upstream (merge + build + comprobacion + rollback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash __PROJECT_DIR__/setup/update-plugin.sh __USER__
+StandardOutput=journal
+StandardError=journal
+Nice=10

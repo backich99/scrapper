@@ -1,0 +1,13 @@
+[Unit]
+Description=Actualiza el plugin al arrancar y todos los dias a las 03:00
+
+[Timer]
+# 2 min despues de cada arranque (red ya disponible)
+OnBootSec=2min
+# Cada dia a las 03:00 hora local
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+Unit=plugin-update.service
+
+[Install]
+WantedBy=timers.target

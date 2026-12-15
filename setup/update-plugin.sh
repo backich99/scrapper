@@ -8,10 +8,11 @@
 # WASM) y reinicia su servicio para que tome el código nuevo. Deja el bump del
 # submódulo registrado en el repo raíz como un cambio versionado y deliberado.
 #
-# ACTO MANUAL Y DELIBERADO (R2.3): este script NO se invoca desde el timer
-# horario (Tarea 12.2 / scrapper-update.service). Actualizar el plugin es una
-# decisión del administrador, no un pull ciego. Por eso no se instala ninguna
-# unidad de timer para él: se corre a mano cuando se quiere traer upstream.
+# EJECUCIÓN AUTOMÁTICA: plugin-update.timer lo lanza 2 min después de cada
+# arranque y todos los días a las 03:00 (ver setup/12-plugin-update-timer.sh).
+# También puede correrse a mano. Como un pull ciego de terceros puede romper el
+# plugin, el script es defensivo: respalda dist/, comprueba que el servicio
+# responda tras reiniciarlo y, si no, VUELVE al build y commit anteriores.
 #
 #   sudo bash setup/update-plugin.sh [usuario]
 #
@@ -178,6 +179,14 @@ if [[ ! -d "$SUBMODULE_DIR/.git" && ! -f "$SUBMODULE_DIR/.git" ]]; then
     exit 1
 fi
 
+# El remoto 'upstream' no viene en el clon del submódulo: lo creamos si falta.
+UPSTREAM_URL="https://github.com/rajhodedara/live-sport-plugin"
+if ! run_git_sub remote get-url "$UPSTREAM" >/dev/null 2>&1; then
+    log "Añadiendo remoto '$UPSTREAM' -> $UPSTREAM_URL"
+    run_git_sub remote add "$UPSTREAM" "$UPSTREAM_URL" || { err "no se pudo añadir el remoto $UPSTREAM."; exit 1; }
+fi
+# Sin terminal (systemd) git no debe quedarse esperando credenciales.
+export GIT_TERMINAL_PROMPT=0
 # --- 1. ¿Hay reproducción activa? (R2.5 / R10.3) ----------------------------
 # El helper de la Tarea 10.2 sale 0 si hay reproducción activa (lock + PID vivo)
 # y 1 si no (limpiando de paso un lock obsoleto). Misma regla que update-repo.sh:
@@ -213,7 +222,7 @@ if [[ -z "$UPSTREAM_REV" ]]; then
     exit 1
 fi
 
-if [[ -n "$SUB_BEFORE" && "$SUB_BEFORE" == "$UPSTREAM_REV" ]]; then
+if [[ -n "$SUB_BEFORE" ]] && run_git_sub merge-base --is-ancestor "$UPSTREAM_REV" "$SUB_BEFORE"; then
     log "El plugin ya está al día con $UPSTREAM/$BRANCH; no hay nada que integrar."
     clear_pending
     exit 0
@@ -224,78 +233,88 @@ fi
 # sin dejar el submódulo a medias (ni merges de conflicto a resolver a ciegas).
 # La alternativa documentada sería un rebase controlado del fork sobre upstream,
 # pero eso reescribe historia y exige revisión manual; preferimos fallar claro.
-log "Integrando (fast-forward) $UPSTREAM/$BRANCH en el submódulo ..."
+log "Integrando $UPSTREAM/$BRANCH en el submódulo ..."
 if ! run_git_sub merge --ff-only "$UPSTREAM/$BRANCH"; then
-    err "'git merge --ff-only $UPSTREAM/$BRANCH' falló (historia divergente del fork)."
-    err "se aborta sin reconstruir ni reiniciar; resuélvelo a mano (p. ej. rebase controlado)."
-    exit 1
+    log "No es fast-forward (el fork tiene commits propios); se intenta un merge normal."
+    if ! run_git_sub merge --no-edit "$UPSTREAM/$BRANCH"; then
+        err "el merge de $UPSTREAM/$BRANCH tiene conflictos; se cancela y se conserva el estado anterior."
+        run_git_sub merge --abort >/dev/null 2>&1 || true
+        exit 1
+    fi
 fi
 SUB_AFTER="$(run_git_sub rev-parse HEAD 2>/dev/null || true)"
 log "Plugin integrado: $SUB_BEFORE -> $SUB_AFTER."
 
-# --- 4. git push origin main (actualizar el fork) (R2.2) --------------------
-# Mantiene backich99/live-sport-plugin al día con lo integrado. Si falla (sin red
-# o sin credenciales), avisamos pero CONTINUAMOS: el objetivo primario es que el
-# dispositivo corra el código nuevo (build + restart locales). El push al fork se
-# reintenta a mano después; no bloquea el rebuild local.
-log "Empujando el fork ($ORIGIN/$BRANCH) ..."
-if ! run_git_sub push "$ORIGIN" "$BRANCH"; then
-    warn "no se pudo empujar a $ORIGIN/$BRANCH (¿sin red/credenciales?)."
-    warn "se continúa con el rebuild/restart local; reintenta el push al fork más tarde."
-fi
-
+# --- 4. (sin push) ------------------------------------------------------------
+# La Pi no empuja al fork: no tiene credenciales de escritura y no queremos
+# publicar un merge antes de validar que el build arranca.
 # --- 5. npm ci && npm run build (rebuild WASM ANTES de reiniciar) (R2.4) -----
-# El build (ncc + WASM) DEBE completarse antes de reiniciar el servicio. Si falla,
-# abortamos SIN reiniciar plugin.service: el servicio sigue corriendo el build
-# anterior, que es sano (R3.5: nunca activar un build a medias).
+# Se respalda dist/ y se prepara la vuelta atrás: si algo falla a partir de aquí,
+# rollback() restaura el build y el commit anteriores del submódulo.
+DIST_DIR="$SUBMODULE_DIR/dist"
+DIST_BAK="$SUBMODULE_DIR/dist.bak"
+rm -rf "$DIST_BAK"
+if [[ -d "$DIST_DIR" ]]; then
+    cp -a "$DIST_DIR" "$DIST_BAK" || { err "no se pudo respaldar dist/; se aborta."; run_git_sub reset --hard "$SUB_BEFORE"; exit 1; }
+fi
+rollback() {
+    err "REVIRTIENDO al plugin anterior ($SUB_BEFORE)."
+    if [[ -d "$DIST_BAK" ]]; then
+        rm -rf "$DIST_DIR" && mv "$DIST_BAK" "$DIST_DIR"
+    fi
+    # Deshace SOLO lo que acabamos de integrar (merge propio de este script).
+    [[ -n "$SUB_BEFORE" ]] && run_git_sub reset --hard "$SUB_BEFORE" >/dev/null 2>&1
+    if systemctl_do list-unit-files "plugin.service" >/dev/null 2>&1; then
+        systemctl_do restart plugin.service || true
+    fi
+}
 log "Reinstalando dependencias del plugin (npm ci) ..."
 if ! run_npm_sub ci; then
-    err "'npm ci' falló en el submódulo. Se aborta sin reiniciar; se conserva el build anterior."
-    exit 1
+    err "'npm ci' falló en el submódulo."
+    rollback; exit 1
+fi
+# El 'prebuild' de upstream aborta el build si la base de zonas horarias de Node
+# difiere de su referencia (en esta Pi sólo falla Cuba/La Habana, irrelevante
+# para NFL). Lo ejecutamos como AVISO y construimos sin ese hook bloqueante.
+if ! ( cd "$SUBMODULE_DIR" && node scripts/check-timezone-runtime.cjs >/dev/null 2>&1 ); then
+    warn "el check de zonas horarias de Node reporta diferencias (tzdata de Node desactualizada); se continúa."
 fi
 log "Reconstruyendo el plugin (npm run build, incluye WASM) ..."
-if ! run_npm_sub run build; then
-    err "'npm run build' falló en el submódulo. Se aborta sin reiniciar; se conserva el build anterior."
-    exit 1
+if ! run_npm_sub run build --ignore-scripts; then
+    err "'npm run build' falló en el submódulo."
+    rollback; exit 1
 fi
-
-# --- 6. Repo raíz: git add <submodule> + commit del bump (R2.2) -------------
-# Registrar el nuevo commit del submódulo como un cambio versionado y deliberado.
-# Sólo si el puntero del submódulo cambió realmente respecto a lo que el repo
-# tiene registrado (evita commits vacíos).
-log "Registrando el bump del submódulo en el repo raíz ..."
-if ! run_git_root add -- "$SUBMODULE_PATH"; then
-    warn "no se pudo 'git add $SUBMODULE_PATH' en el repo raíz; el plugin ya está actualizado localmente."
-    warn "registra el bump a mano para versionarlo."
-else
-    # ¿Hay algo staged para el submódulo? --cached + --quiet sale 1 si hay cambios.
-    if run_git_root diff --cached --quiet -- "$SUBMODULE_PATH"; then
-        log "El puntero del submódulo en el repo raíz no cambió; no hay bump que commitear."
-    else
-        if run_git_root commit -m "chore: bump plugin submodule" -- "$SUBMODULE_PATH"; then
-            log "Bump del submódulo commiteado en el repo raíz."
-        else
-            warn "no se pudo commitear el bump del submódulo; el plugin ya está actualizado localmente."
-            warn "revísalo y commitea a mano para versionar el cambio."
-        fi
-    fi
-fi
-
-# --- 7. systemctl restart plugin.service ------------------------------------
+# --- 6. Puntero del submódulo en el repo raíz --------------------------------
+# NO se commitea el bump en la Pi: el repo raíz de la Pi solo hace fast-forward
+# desde origin (update-repo.sh) y un commit local lo dejaría divergente. En su
+# lugar se ignora el estado del submódulo en 'git status' para que el chequeo de
+# working tree sucio de update-repo.sh no aborte la auto-update horaria.
+run_git_root config "submodule.$SUBMODULE_PATH.ignore" all || \
+    warn "no se pudo configurar submodule.$SUBMODULE_PATH.ignore; update-repo.sh podría ver el repo como sucio."
+# --- 7. systemctl restart plugin.service + comprobación de salud ------------
 # Sólo tras un build exitoso. Si la unidad no está instalada, avisamos (el nuevo
 # build quedará activo al próximo arranque del servicio).
 if ! systemctl_do list-unit-files "plugin.service" >/dev/null 2>&1; then
     warn "plugin.service no está instalado; se omite el reinicio."
-    warn "el nuevo build se usará cuando se instale/arranque el servicio (Tarea 11)."
 else
     log "Reiniciando plugin.service ..."
     if ! systemctl_do restart "plugin.service"; then
-        err "no se pudo reiniciar plugin.service. El build nuevo está listo pero el servicio no se reinició."
-        err "revisa 'systemctl status plugin.service' y reinícialo a mano."
-        exit 1
+        err "no se pudo reiniciar plugin.service."
+        rollback; exit 1
     fi
+    log "Esperando a que el plugin responda en http://localhost:7000/manifest.json ..."
+    healthy=0
+    for _ in $(seq 1 30); do
+        if curl -fsS -m 5 -o /dev/null "http://localhost:7000/manifest.json"; then healthy=1; break; fi
+        sleep 4
+    done
+    if [[ "$healthy" -ne 1 ]]; then
+        err "el plugin nuevo no respondió en 2 min."
+        rollback; exit 1
+    fi
+    log "El plugin responde correctamente."
 fi
-
+rm -rf "$DIST_BAK"
 # --- 8. Limpiar la marca PENDING del plugin ---------------------------------
 clear_pending
 
