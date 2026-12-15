@@ -231,11 +231,16 @@ systemctl_do() {
 
 restart_unit() {
     local unit="$1"
-    # Solo reiniciamos unidades instaladas (evita ruido si una no aplica a este
-    # equipo, p. ej. kiosk.service vs kiosk-wayland.service). `list-unit-files`
-    # con el nombre exacto sale != 0 si la unidad no existe.
+    # Solo reiniciamos unidades instaladas Y habilitadas: una unidad vieja que
+    # quedó instalada pero deshabilitada (p. ej. kiosk.service tras pasar a
+    # LightDM) arrancaría al reiniciarla y entraría en bucle de fallos.
+    # `list-unit-files` con el nombre exacto sale != 0 si la unidad no existe.
     if ! systemctl_do list-unit-files "$unit" >/dev/null 2>&1; then
         log "$unit no está instalado; se omite."
+        return 0
+    fi
+    if ! systemctl_do is-enabled --quiet "$unit" 2>/dev/null; then
+        log "$unit no está habilitado; se omite."
         return 0
     fi
     log "Reiniciando $unit ..."
@@ -243,15 +248,23 @@ restart_unit() {
         err "no se pudo reiniciar $unit (continúo con el resto)."
         return 1
     fi
+    RESTARTED_UI=1
     return 0
 }
-
 restart_failed=0
+RESTARTED_UI=0
 # UI del kiosk: puede ser la unidad Xorg (kiosk.service) o la Wayland
-# (kiosk-wayland.service) según cómo se haya provisionado el equipo. Reiniciamos
-# la que esté instalada.
+# (kiosk-wayland.service) si el equipo se provisionó con una unidad propia.
 restart_unit "kiosk.service"         || restart_failed=1
 restart_unit "kiosk-wayland.service" || restart_failed=1
+# Con el kiosk por autologin de LightDM (08-lightdm-kiosk.sh) la UI la lanza el
+# autostart de labwc dentro de la sesión de LightDM: no hay unidad propia, y la
+# forma de recargar el código es reiniciar LightDM (el autologin vuelve a abrir
+# la sesión y a lanzar la UI).
+if [[ "$RESTARTED_UI" -eq 0 ]] && systemctl_do is-active --quiet lightdm.service 2>/dev/null; then
+    log "Reiniciando lightdm.service para recargar la UI ..."
+    systemctl_do restart lightdm.service || { err "no se pudo reiniciar lightdm.service."; restart_failed=1; }
+fi
 # Servicio Node del plugin (Tarea 11).
 restart_unit "plugin.service"        || restart_failed=1
 

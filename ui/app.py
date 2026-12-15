@@ -69,7 +69,7 @@ from .gameweek import (
 )
 from . import playback
 from .logos import logo_path
-from .remote import RemoteServer, match_id, match_to_dict
+from .remote import RemoteServer, match_id, match_to_dict, stream_to_dict
 from .teams import slug_terms, team_badge
 
 log = logging.getLogger(__name__)
@@ -456,6 +456,10 @@ class KioskRoot(BoxLayout):
         # Recuerda qué event_id se marcaron "no disponible" entre refrescos (R4.4).
         self._unavailable = UnavailableTracker()
         self._cards: list[MatchCard] = []
+        # Streams ya resueltos por partido (clave: id remoto), para la retícula del
+        # control remoto. Vive aquí y no en la tarjeta porque las tarjetas se
+        # reconstruyen cuando cambia la jornada. Valor: {"switcher", "at", "state"}.
+        self._remote_streams: dict[str, dict] = {}
         self._signature: tuple | None = None
         # True si la lista actual viene del plugin (False = ESPN); lo expone el remoto.
         self._from_plugin = False
@@ -636,39 +640,153 @@ class KioskRoot(BoxLayout):
         """(Hilo Kivy) Estado de reproducción para la API remota."""
         state, card = self._remote_state()
         if card is None:
-            return {"state": state, "match": None, "message": None, "source_label": None}
+            return {
+                "state": state, "match": None, "message": None,
+                "source_label": None, "stream_index": None,
+            }
         label = None
+        stream_index = None
         if state == "playing" and card._switcher is not None:
-            label = source_label(card._switcher.index())
+            cur, total = card._switcher.index()
+            label = source_label((cur, total))
+            stream_index = cur - 1 if 0 < cur <= total else None
         return {
             "state": state,
             "match": match_to_dict(card.game, self._unavailable.is_unavailable(card.event_id)),
             "message": card.status_text,
             "source_label": label,
+            "stream_index": stream_index,
         }
 
-    def remote_play(self, mid: str) -> tuple[int, dict]:
-        """(Hilo Kivy) Elige un partido de la lista actual, igual que un toque local."""
-        card = next((c for c in self._cards if match_id(c.game) == mid), None)
+    # Los streams resueltos se consideran vigentes este tiempo (los tokens caducan).
+    _STREAMS_TTL = 300.0
+
+    def _remote_card(self, mid: str) -> MatchCard | None:
+        """(Hilo Kivy) Tarjeta de un partido: la que está en pantalla o la de la lista."""
+        if self._overlay_visible and self._overlay.card is not None \
+                and match_id(self._overlay.card.game) == mid:
+            return self._overlay.card
+        return next((c for c in self._cards if match_id(c.game) == mid), None)
+
+    def _remote_check_playable(self, card: MatchCard) -> tuple[int, dict] | None:
+        """Devuelve el error HTTP si el partido aún no/ya no se puede ver; ``None`` si sí."""
+        game = card.game
+        if game.is_playable():
+            return None
+        if game.is_final:
+            text = "Partido finalizado"
+        else:
+            start_local = game.start.astimezone().strftime("%H:%M") if game.start else "?"
+            text = f"Disponible ~{start_local}"
+        return self._remote_error(409, "not_playable", text)
+
+    def remote_streams(self, mid: str, refresh: bool = False) -> tuple[int, dict]:
+        """(Hilo Kivy) Lista los streams de un partido para la retícula del móvil.
+
+        Si no hay lista vigente (o ``refresh``), lanza la búsqueda sin reproducir
+        y responde 202; el móvil vuelve a preguntar hasta recibir 200 o un error.
+        """
+        card = self._remote_card(mid)
         if card is None:
             return self._remote_error(404, "unknown_match", "Ese partido ya no está en la lista.")
-        if self._remote_state()[0] != "idle":
+        state, active = self._remote_state()
+        if state != "idle" and (active is None or match_id(active.game) != mid):
             return self._remote_error(
                 409, "busy", "Ya hay un partido en curso; detenlo primero."
             )
+        if state == "resolving":
+            return 202, {"ok": True, "state": "resolving"}
+        entry = self._remote_streams.get(mid)
+        fresh = entry is not None and (time.monotonic() - entry["at"]) <= self._STREAMS_TTL
+        if entry is not None and not refresh and (fresh or state == "playing"):
+            if entry["state"] == "ok" and entry["switcher"] is not None:
+                return 200, self._remote_streams_body(entry["switcher"], state, active, mid)
+            return self._remote_error(409, "no_streams", UNAVAILABLE_TEXT)
+        if state == "playing":
+            # Reproduciendo: no se vuelve a buscar (cortaría el caché en uso).
+            return self._remote_error(409, "busy", "Detén el partido para actualizar los streams.")
+        blocked = self._remote_check_playable(card)
+        if blocked is not None:
+            return blocked
+        self._begin_resolution(card, autoplay=False)
+        return 202, {"ok": True, "state": "resolving"}
+
+    def _remote_streams_body(self, switcher, state: str, active, mid: str) -> dict:
+        items = [stream_to_dict(st, i) for i, st in enumerate(switcher.streams())]
+        current = None
+        if state == "playing" and active is not None and match_id(active.game) == mid:
+            cur, total = switcher.index()
+            current = cur - 1 if 0 < cur <= total else None
+        return {"ok": True, "streams": items, "current": current}
+
+    def remote_play(self, mid: str, index: int | None = None) -> tuple[int, dict]:
+        """(Hilo Kivy) Reproduce un partido igual que un toque local.
+
+        Sin ``index`` busca y reproduce el mejor stream. Con ``index`` reproduce el
+        de la lista ya resuelta, también para cambiar a mitad de partido.
+        """
+        card = self._remote_card(mid)
+        if card is None:
+            return self._remote_error(404, "unknown_match", "Ese partido ya no está en la lista.")
+        state, active = self._remote_state()
+        if index is not None:
+            return self._remote_play_index(card, mid, index, state, active)
+        if state != "idle":
+            return self._remote_error(
+                409, "busy", "Ya hay un partido en curso; detenlo primero."
+            )
+        blocked = self._remote_check_playable(card)
+        if blocked is not None:
+            return blocked
         game = card.game
-        if not game.is_playable():
-            if game.is_final:
-                text = "Partido finalizado"
-            else:
-                start_local = game.start.astimezone().strftime("%H:%M") if game.start else "?"
-                text = f"Disponible ~{start_local}"
-            return self._remote_error(409, "not_playable", text)
         self._on_select(card)
         return 202, {
             "ok": True, "state": "resolving",
             "match": match_to_dict(game, self._unavailable.is_unavailable(card.event_id)),
         }
+
+    def _remote_play_index(self, card: MatchCard, mid: str, index: int,
+                           state: str, active) -> tuple[int, dict]:
+        """(Hilo Kivy) Reproduce el stream ``index`` de la lista ya resuelta."""
+        if state == "resolving":
+            return self._remote_error(409, "busy", "Se está buscando el stream; espera un momento.")
+        if state == "playing" and (active is None or match_id(active.game) != mid):
+            return self._remote_error(
+                409, "busy", "Ya hay un partido en curso; detenlo primero."
+            )
+        entry = self._remote_streams.get(mid)
+        if entry is None or entry["state"] != "ok" or entry["switcher"] is None:
+            return self._remote_error(
+                409, "no_streams", "Primero hay que buscar los streams de este partido."
+            )
+        if state == "idle" and (time.monotonic() - entry["at"]) > self._STREAMS_TTL:
+            return self._remote_error(
+                409, "stale", "La lista de streams caducó; actualízala."
+            )
+        switcher = entry["switcher"]
+        stream = switcher.select(index)
+        if stream is None:
+            return self._remote_error(404, "unknown_stream", "Ese stream no existe.")
+        card._switcher = switcher
+        # Cambiar de stream: parar la vigilancia (el hueco entre stop y play no es
+        # un fin de stream), parar mpv y arrancar el nuevo.
+        self._stop_playback_watch()
+        self.player.stop()
+        try:
+            self._play_stream(stream)
+        except RuntimeError as exc:
+            log.error("No se pudo reproducir el stream %s: %s", index, exc)
+            card.set_status("Error al reproducir", LIVE_RED)
+            self._release_playback_lock()
+            self._hide_overlay()
+            return self._remote_error(
+                502, "play_failed", "No se pudo abrir ese stream; prueba otro."
+            )
+        self._acquire_playback_lock()
+        card.set_status("Reproduciendo en TV", ACCENT)
+        self._show_overlay(card)
+        self._start_playback_watch(card)
+        return 200, {"ok": True, "state": "playing", "stream_index": index}
 
     def remote_stop(self) -> tuple[int, dict]:
         """(Hilo Kivy) Detiene la reproducción (idempotente)."""
@@ -695,16 +813,25 @@ class KioskRoot(BoxLayout):
                 card.set_status(f"Disponible ~{start_local}", WARN)
             return
 
-        # En horario: resolver StreamEast en segundo plano para no bloquear la UI.
+        self._begin_resolution(card, autoplay=True)
+
+    def _begin_resolution(self, card: MatchCard, autoplay: bool) -> None:
+        """Lanza la resolución de streams en segundo plano.
+
+        ``autoplay=True`` reproduce el mejor stream al terminar (toque local o
+        ``/api/play`` sin índice); ``False`` solo deja la lista disponible para que
+        el usuario elija desde el control remoto.
+        """
+        game = card.game
         card._busy = True
         card.set_status("Buscando stream…", ACCENT)
         a_terms = slug_terms(game.away_name, game.away_abbr)
         b_terms = slug_terms(game.home_name, game.home_abbr)
         threading.Thread(
-            target=self._resolve_and_play, args=(card, a_terms, b_terms), daemon=True
+            target=self._resolve_and_play, args=(card, a_terms, b_terms, autoplay), daemon=True
         ).start()
 
-    def _resolve_and_play(self, card: MatchCard, a_terms, b_terms) -> None:
+    def _resolve_and_play(self, card: MatchCard, a_terms, b_terms, autoplay: bool = True) -> None:
         """(Hilo) Resuelve el stream del partido y programa su reproducción.
 
         Flujo (diseño §5, Flujo B; Requisitos 6.1, 6.2, 5.2):
@@ -750,6 +877,21 @@ class KioskRoot(BoxLayout):
             # Guardar el switcher en la tarjeta para los controles de la Tarea 9
             # ("Siguiente"/"Detener"), aunque sea None.
             card._switcher = switcher
+            # Y en el caché del control remoto (sobrevive a la reconstrucción de tarjetas).
+            self._remote_streams[match_id(card.game)] = {
+                "switcher": switcher,
+                "at": time.monotonic(),
+                "state": "ok" if best is not None else "empty",
+            }
+
+            if not autoplay:
+                # Solo búsqueda (retícula del remoto): no se reproduce nada.
+                if best is None:
+                    self._unavailable.mark(card.event_id)
+                    card.set_status(UNAVAILABLE_TEXT, WARN)
+                else:
+                    card.set_status(card.game.status_text(), card._status_color())
+                return
 
             if best is None:
                 # Sin stream reproducible (vacío, fallback fallido o timeout):
@@ -1168,6 +1310,7 @@ class ScrapperApp(App):
         backend = SimpleNamespace(
             list_matches=root.remote_list_matches,
             get_status=root.remote_status,
+            streams=root.remote_streams,
             play=root.remote_play,
             stop=root.remote_stop,
         )

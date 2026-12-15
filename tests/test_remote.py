@@ -21,7 +21,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from ui.remote import MAX_BODY_BYTES, RemoteServer, match_id, match_to_dict  # noqa: E402
+from ui.remote import (  # noqa: E402
+    MAX_BODY_BYTES, RemoteServer, match_id, match_to_dict, stream_to_dict,
+)
 
 PAGE = "<!doctype html><title>remote</title>"
 
@@ -40,6 +42,8 @@ class FakeBackend:
     def __init__(self) -> None:
         self.ids = {"abc", "def"}
         self.played: list[str] = []
+        self.played_index: list[int | None] = []
+        self.streams_calls: list[tuple[str, bool]] = []
         self.stopped = 0
         self.play_result: tuple[int, dict] | None = None
         self.state = "idle"
@@ -51,12 +55,24 @@ class FakeBackend:
     def get_status(self) -> dict:
         return {"state": self.state, "match": None, "message": None, "source_label": None}
 
-    def play(self, mid: str):
+    def streams(self, mid: str, refresh: bool):
+        self.streams_calls.append((mid, refresh))
+        if mid not in self.ids:
+            return 404, {"ok": False, "error": "unknown_match", "message": "No existe."}
+        return 200, {"ok": True, "streams": [
+            {"index": 0, "source": "DaddyLive", "name": "ESPN", "quality": "HD"},
+            {"index": 1, "source": "PPV.st", "name": "", "quality": "1080p"},
+        ], "current": None}
+
+    def play(self, mid: str, index: int | None = None):
         if mid not in self.ids:
             return 404, {"ok": False, "error": "unknown_match", "message": "No existe."}
         if self.play_result:
             return self.play_result
         self.played.append(mid)
+        self.played_index.append(index)
+        if index is not None:
+            return 200, {"ok": True, "state": "playing", "stream_index": index}
         return 202, {"ok": True, "state": "resolving", "match": None}
 
     def stop(self):
@@ -106,6 +122,35 @@ class RemoteServerTests(unittest.TestCase):
         code, body, _ = self._post("/api/play", {"id": "abc"})
         self.assertEqual(code, 202)
         self.assertEqual(self.backend.played, ["abc"])
+
+    def test_play_with_index(self) -> None:
+        code, body, _ = self._post("/api/play", {"id": "abc", "index": 3})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["stream_index"], 3)
+        self.assertEqual(self.backend.played_index, [3])
+        self._post("/api/play", {"id": "abc"})
+        self.assertEqual(self.backend.played_index, [3, None])
+
+    def test_play_bad_index(self) -> None:
+        for bad in (-1, 1000, "2", 1.5, True, [1]):
+            code, body, _ = self._post("/api/play", {"id": "abc", "index": bad})
+            self.assertEqual(code, 400, bad)
+            self.assertEqual(json.loads(body)["error"], "bad_request")
+        self.assertEqual(self.backend.played, [])
+
+    def test_streams_endpoint(self) -> None:
+        code, body, _ = self._post("/api/streams", {"id": "abc"})
+        data = json.loads(body)
+        self.assertEqual(code, 200)
+        self.assertEqual([s["source"] for s in data["streams"]], ["DaddyLive", "PPV.st"])
+        self._post("/api/streams", {"id": "abc", "refresh": True})
+        self.assertEqual(self.backend.streams_calls, [("abc", False), ("abc", True)])
+        code, body, _ = self._post("/api/streams", {"id": "nope"})
+        self.assertEqual(code, 404)
+        for payload in ({}, {"id": ""}, {"id": 5}):
+            self.assertEqual(self._post("/api/streams", payload)[0], 400)
+        self.assertEqual(self._post("/api/streams", {"id": "abc"}, ctype="text/plain")[0], 415)
+        self.assertEqual(self._req("GET", "/api/streams")[0], 405)
 
     def test_play_unknown_id(self) -> None:
         code, body, _ = self._post("/api/play", {"id": "nope"})
@@ -182,6 +227,25 @@ class RemoteServerTests(unittest.TestCase):
 
 
 class HelpersTests(unittest.TestCase):
+    def test_stream_to_dict_parses_label(self) -> None:
+        st = SimpleNamespace(
+            label="🏈 PPV.st | 📺 HD | ESPN 🇺🇸 [US • English]\n📺 Quality: 1080p · 12.7 Mbps",
+            source="🏈 PPV.st", resolution_height=1080,
+        )
+        d = stream_to_dict(st, 4)
+        self.assertEqual(d["index"], 4)
+        self.assertEqual(d["source"], "PPV.st")
+        self.assertEqual(d["name"], "ESPN 🇺🇸 [US • English]")
+        self.assertEqual(d["quality"], "1080p · 12.7 Mbps")
+
+    def test_stream_to_dict_fallbacks(self) -> None:
+        st = SimpleNamespace(label="", source="DaddyLive", resolution_height=720)
+        d = stream_to_dict(st, 0)
+        self.assertEqual((d["source"], d["name"], d["quality"]), ("DaddyLive", "", "720p"))
+        st = SimpleNamespace(label="🏈 SportsBite\n📺 Quality: HD", source="🏈 SportsBite",
+                             resolution_height=None)
+        self.assertEqual(stream_to_dict(st, 1)["quality"], "HD")
+
     def test_match_id_with_event_id(self) -> None:
         self.assertEqual(match_id(_game("EV123")), "EV123")
 

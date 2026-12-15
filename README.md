@@ -437,7 +437,8 @@ La app del kiosk sirve una página para el celular, en la misma red local. Desde
 
 **Cómo abrirla:** con el móvil en la misma red Wi-Fi, abre `http://<ip-de-la-pi>:8080` (por ejemplo `http://10.10.0.246:8080`).
 
-- Si hay un partido en curso o buscándose, hay que pulsar **Detener** antes de elegir otro (igual que en la táctil).
+- Al tocar un partido se abre una **retícula de streams** (proveedor, canal y calidad). Toca uno para verlo en la TV; si no carga, toca otro o pulsa **Siguiente ▶**, sin detener el partido. El stream actual aparece resaltado ("EN LA TV") y los ya probados, atenuados. **Actualizar lista** vuelve a buscar los streams (por ejemplo si caducaron).
+- Si hay un partido en curso o buscándose, hay que pulsar **Detener** antes de elegir *otro* partido (igual que en la táctil). Cambiar de stream dentro del mismo partido no lo requiere.
 - El estado se actualiza solo cada 2 s; Detener en la táctil se refleja en el móvil.
 - Volumen y pausa siguen en la TV/mando (mpv no los expone). La app Tizen queda fuera de alcance. El modo `canales` no tiene control remoto.
 
@@ -463,15 +464,18 @@ Un valor inválido registra una advertencia y usa el default. Si el puerto está
 | Método y ruta | Respuesta |
 |---|---|
 | `GET /api/matches` | 200 `{"ok", "loaded", "source", "matches": [{"id","title","away","home","league","state","status_text","start","playable","unavailable"}]}` |
-| `GET /api/status` | 200 `{"ok", "state": "idle"\|"resolving"\|"playing", "match", "message", "source_label"}` |
-| `POST /api/play` `{"id": "<id>"}` | 202 al iniciar la búsqueda (consultar `/api/status`). 400 petición inválida, 404 `unknown_match` (el id no está en la lista actual), 409 `busy` o `not_playable`, 413 cuerpo > 4 KB, 415 sin `Content-Type: application/json` |
+| `GET /api/status` | 200 `{"ok", "state": "idle"\|"resolving"\|"playing", "match", "message", "source_label", "stream_index"}` |
+| `POST /api/streams` `{"id": "<id>", "refresh": false}` | Busca los streams del partido **sin reproducir**. 202 mientras busca (repetir la llamada); 200 `{"ok", "streams": [{"index","source","name","quality"}], "current"}` (`current` = índice en la TV o `null`). Reutiliza la lista durante 5 min salvo `refresh: true`. 404 `unknown_match`, 409 `busy`, `not_playable` o `no_streams` |
+| `POST /api/play` `{"id": "<id>"}` | Busca y reproduce el mejor stream: 202 al iniciar (consultar `/api/status`). 400 petición inválida, 404 `unknown_match` (el id no está en la lista actual), 409 `busy` o `not_playable`, 413 cuerpo > 4 KB, 415 sin `Content-Type: application/json` |
+| `POST /api/play` `{"id": "<id>", "index": N}` | Reproduce el stream `N` (base 0) de la lista obtenida con `/api/streams`, también para cambiar de stream a mitad de partido. 200 `{"state":"playing","stream_index"}`. 404 `unknown_stream`, 409 `no_streams` (primero llamar a `/api/streams`), `stale` (lista caducada) o `busy`, 502 `play_failed` (mpv no pudo abrirlo; probar otro) |
 | `POST /api/stop` | 200 (idempotente). 409 `busy` mientras se busca el stream |
 
 Los errores son `{"ok": false, "error": "<código>", "message": "<texto>"}`. También responden 404/405 (ruta o método desconocidos), 500 `internal` y 503 `ui_timeout` (la pantalla no responde en 5 s).
 
 ```bash
 curl http://10.10.0.246:8080/api/matches
-curl -X POST -H 'Content-Type: application/json' -d '{"id":"<id>"}' http://10.10.0.246:8080/api/play
+curl -X POST -H 'Content-Type: application/json' -d '{"id":"<id>"}' http://10.10.0.246:8080/api/streams
+curl -X POST -H 'Content-Type: application/json' -d '{"id":"<id>","index":1}' http://10.10.0.246:8080/api/play
 curl -X POST -H 'Content-Type: application/json' -d '{}' http://10.10.0.246:8080/api/stop
 ```
 

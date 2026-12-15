@@ -28,6 +28,31 @@
   .meta { color:var(--dim); font-size:14px; margin-top:4px; }
   .live { color:var(--live); font-weight:700; margin-right:6px; }
   #empty { text-align:center; color:var(--dim); padding:32px 16px; }
+  #panel { display:none; padding:12px; }
+  #panelhead { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+  #back { flex:0 0 auto; min-height:44px; padding:0 14px; border:0; border-radius:12px;
+          background:var(--card); color:var(--text); font:inherit; font-weight:600; }
+  #ptitle { flex:1 1 auto; font-size:17px; font-weight:700; min-width:0; }
+  #pnote { color:var(--dim); font-size:14px; min-height:18px; margin:0 2px 10px; }
+  #actions { display:flex; gap:10px; margin-bottom:12px; }
+  #actions button { flex:1; min-height:48px; border:0; border-radius:12px; background:var(--card);
+                    color:var(--text); font:inherit; font-weight:600; }
+  #actions button:disabled { opacity:.4; }
+  #next { background:var(--accent) !important; color:#06101f !important; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; }
+  .tile { position:relative; min-height:92px; padding:10px 10px 10px 38px; border:2px solid transparent;
+          border-radius:14px; text-align:left; background:var(--card); color:var(--text); font:inherit;
+          display:block; overflow:hidden; }
+  .tile:active { filter:brightness(1.25); }
+  .tile.cur { border-color:var(--accent); background:#243a63; }
+  .tile.bad { opacity:.55; }
+  .tile .n { position:absolute; left:10px; top:10px; width:22px; height:22px; border-radius:50%;
+             background:#0d111d; color:var(--dim); font-size:12px; font-weight:700; line-height:22px; text-align:center; }
+  .tile.cur .n { background:var(--accent); color:#06101f; }
+  .tile .src { font-weight:700; font-size:15px; }
+  .tile .nm { color:var(--text); font-size:13px; margin-top:2px; word-break:break-word; }
+  .tile .q { color:var(--dim); font-size:12px; margin-top:4px; }
+  .tile .tv { color:var(--accent); font-size:12px; font-weight:700; margin-top:4px; }
   #toast { position:fixed; left:12px; right:12px; bottom:16px; background:#000c; color:#fff; padding:12px 16px;
            border-radius:12px; display:none; z-index:3; }
 </style>
@@ -41,12 +66,25 @@
 </div>
 <div id="empty">Cargando partidos…</div>
 <ul id="list"></ul>
+<div id="panel">
+  <div id="panelhead">
+    <button id="back" type="button">← Partidos</button>
+    <div id="ptitle"></div>
+  </div>
+  <div id="pnote"></div>
+  <div id="actions">
+    <button id="next" type="button" disabled>Siguiente ▶</button>
+    <button id="refresh" type="button">Actualizar lista</button>
+  </div>
+  <div id="grid"></div>
+</div>
 <div id="toast" role="status"></div>
 <script>
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
   var lastState = null, toastTimer = null, lastMatches = [];
+  var sel = null, streams = [], curIdx = null, tried = {}, pollTimer = null, autoOpen = true;
 
   function toast(msg) {
     var t = $("toast");
@@ -84,6 +122,7 @@
     $("stop").style.display = state === "idle" ? "none" : "block";
     if (lastState !== null && lastState !== state) { loadMatches(); }
     lastState = state;
+    syncSelection(s);
   }
 
   function renderMatches(d) {
@@ -92,6 +131,7 @@
     list.textContent = "";
     $("empty").style.display = lastMatches.length ? "none" : "block";
     $("empty").textContent = d.loaded ? "No hay partidos." : "Cargando partidos…";
+    if (sel) { $("empty").style.display = "none"; }
     lastMatches.forEach(function (m) {
       var li = document.createElement("li");
       var b = document.createElement("button");
@@ -111,17 +151,104 @@
       meta.appendChild(document.createTextNode(m.unavailable ? "No disponible" : m.status_text));
       b.appendChild(t);
       b.appendChild(meta);
-      b.addEventListener("click", function () { play(m.id); });
+      b.addEventListener("click", function () { openMatch(m); });
       li.appendChild(b);
       list.appendChild(li);
     });
   }
 
-  function play(id) {
-    api("/api/play", { id: id }).then(function (r) {
-      if (!r.ok) { toast(r.message || "No se pudo reproducir."); }
+  function showPanel(on) {
+    $("panel").style.display = on ? "block" : "none";
+    $("list").style.display = on ? "none" : "grid";
+    if (on) { $("empty").style.display = "none"; }
+    else { $("empty").style.display = lastMatches.length ? "none" : "block"; }
+  }
+  function openMatch(m) {
+    if (!m || (sel && sel.id === m.id)) { return; }
+    sel = { id: m.id, title: m.title };
+    streams = []; curIdx = null; tried = {};
+    $("ptitle").textContent = m.title;
+    $("pnote").textContent = "Buscando streams…";
+    renderGrid();
+    showPanel(true);
+    fetchStreams(false);
+  }
+  function closePanel() {
+    autoOpen = false;
+    sel = null; streams = []; curIdx = null; tried = {};
+    clearTimeout(pollTimer);
+    showPanel(false);
+  }
+  function fetchStreams(refresh) {
+    clearTimeout(pollTimer);
+    var id = sel && sel.id;
+    if (!id) { return; }
+    api("/api/streams", { id: id, refresh: !!refresh }).then(function (r) {
+      if (!sel || sel.id !== id) { return; }
+      setOnline(true);
+      if (r.httpStatus === 202) {
+        $("pnote").textContent = "Buscando streams…";
+        pollTimer = setTimeout(function () { fetchStreams(false); }, 1500);
+      } else if (r.ok) {
+        streams = r.streams || [];
+        curIdx = r.current;
+        $("pnote").textContent = streams.length
+          ? "Toca un stream. Si no carga, elige otro o pulsa Siguiente."
+          : "No hay streams para este partido.";
+        renderGrid();
+      } else {
+        $("pnote").textContent = r.message || "No se pudieron cargar los streams.";
+        toast(r.message || "No se pudieron cargar los streams.");
+        if (r.error === "busy" || r.error === "not_playable" || r.error === "unknown_match") { closePanel(); }
+        renderGrid();
+      }
+    }).catch(function () { setOnline(false); pollTimer = setTimeout(function () { fetchStreams(false); }, 3000); });
+  }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) { e.className = cls; }
+    if (text !== undefined) { e.textContent = text; }
+    return e;
+  }
+  function renderGrid() {
+    var g = $("grid");
+    g.textContent = "";
+    streams.forEach(function (st) {
+      var b = el("button", "tile" + (st.index === curIdx ? " cur" : "") + (tried[st.index] && st.index !== curIdx ? " bad" : ""));
+      b.type = "button";
+      b.appendChild(el("div", "n", String(st.index + 1)));
+      b.appendChild(el("div", "src", st.source || "Stream"));
+      if (st.name) { b.appendChild(el("div", "nm", st.name)); }
+      if (st.quality) { b.appendChild(el("div", "q", st.quality)); }
+      if (st.index === curIdx) { b.appendChild(el("div", "tv", "▶ EN LA TV")); }
+      b.addEventListener("click", function () { playIndex(st.index); });
+      g.appendChild(b);
+    });
+    var hasNext = curIdx !== null && curIdx + 1 < streams.length;
+    $("next").disabled = !hasNext;
+  }
+  function playIndex(i) {
+    if (!sel) { return; }
+    tried[i] = true;
+    api("/api/play", { id: sel.id, index: i }).then(function (r) {
+      if (r.ok) { curIdx = i; renderGrid(); }
+      else {
+        toast(r.message || "No se pudo reproducir.");
+        if (r.error === "stale") { fetchStreams(true); }
+      }
       loadStatus();
     }).catch(function () { setOnline(false); });
+  }
+  function nextStream() { if (curIdx !== null && curIdx + 1 < streams.length) { playIndex(curIdx + 1); } }
+  function syncSelection(s) {
+    // Si la Pi ya está con un partido (p. ej. abriste la página con algo en curso), muestra su retícula.
+    // Tras "← Partidos" no se reabre solo hasta que la Pi vuelva a quedar libre.
+    if (s.state === "idle") { autoOpen = true; }
+    else if (s.match && !sel && autoOpen) { autoOpen = false; openMatch(s.match); }
+    if (!sel) { return; }
+    var mine = s.match && s.match.id === sel.id;
+    var now = (s.state === "playing" && mine && typeof s.stream_index === "number") ? s.stream_index : null;
+    if (now !== curIdx) { curIdx = now; renderGrid(); }
   }
 
   function stop() {
@@ -142,6 +269,9 @@
   }
 
   $("stop").addEventListener("click", stop);
+  $("back").addEventListener("click", closePanel);
+  $("next").addEventListener("click", nextStream);
+  $("refresh").addEventListener("click", function () { streams = []; curIdx = null; renderGrid(); $("pnote").textContent = "Buscando streams…"; fetchStreams(true); });
 
   setInterval(function () { if (!document.hidden) { loadStatus(); } }, 2000);
   setInterval(function () { if (!document.hidden) { loadMatches(); } }, 15000);

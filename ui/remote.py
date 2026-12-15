@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Protocol
@@ -31,6 +32,7 @@ log = logging.getLogger(__name__)
 # Límites de validación en el borde de la API.
 MAX_BODY_BYTES = 4096
 MAX_ID_LENGTH = 120
+MAX_STREAM_INDEX = 999
 
 
 def match_id(game: Any) -> str:
@@ -66,6 +68,45 @@ def match_to_dict(game: Any, unavailable: bool) -> dict:
     }
 
 
+_LEADING_NON_WORD = re.compile(r"^[^\w]+")
+_QUALITY_RE = re.compile(r"quality:\s*(.+)", re.IGNORECASE)
+_GENERIC_QUALITY = {"hd", "fhd", "sd", "4k", "uhd"}
+
+
+def stream_to_dict(stream: Any, index: int) -> dict:
+    """Serializa un stream al formato ``Stream`` de la API (para la retícula).
+
+    ``label`` del plugin viene como ``"<icono> <Proveedor> | <canal> [...]\n📺 Quality: HD"``;
+    se separa en proveedor (``source``), nombre del canal (``name``) y calidad.
+    """
+    label = str(getattr(stream, "label", "") or "")
+    lines = label.splitlines()
+    first = lines[0] if lines else ""
+    segments = [seg.strip() for seg in first.split("|")][1:]
+    parts = []
+    for seg in segments:
+        seg = _LEADING_NON_WORD.sub("", seg).strip()
+        if seg and seg.lower() not in _GENERIC_QUALITY:
+            parts.append(seg)
+    name = " · ".join(parts)[:80]
+    quality = ""
+    for line in lines[1:]:
+        found = _QUALITY_RE.search(line)
+        if found:
+            quality = found.group(1).strip()
+            break
+    height = getattr(stream, "resolution_height", None)
+    if not quality and height:
+        quality = f"{height}p"
+    source = _LEADING_NON_WORD.sub("", str(getattr(stream, "source", "") or "")).strip()
+    return {
+        "index": index,
+        "source": source[:40],
+        "name": name,
+        "quality": quality[:40],
+    }
+
+
 class RemoteBackend(Protocol):
     """Operaciones que el servidor necesita de la app (se ejecutan en el hilo de la UI)."""
 
@@ -75,8 +116,16 @@ class RemoteBackend(Protocol):
     def get_status(self) -> dict:
         """``{"state": "idle"|"resolving"|"playing", "match", "message", "source_label"}``."""
 
-    def play(self, match_id: str) -> tuple[int, dict]:
-        """Elige un partido de la lista actual. Devuelve ``(código HTTP, cuerpo)``."""
+    def streams(self, match_id: str, refresh: bool) -> tuple[int, dict]:
+        """Lista los streams de un partido (los busca si hace falta, sin reproducir).
+
+        202 mientras se buscan; 200 ``{"streams": [Stream, ...], "current": int|None}``.
+        """
+
+    def play(self, match_id: str, index: int | None = None) -> tuple[int, dict]:
+        """Reproduce un partido. Sin ``index`` elige el mejor stream; con ``index``
+        reproduce ese stream de la lista (también para cambiar a mitad de partido).
+        Devuelve ``(código HTTP, cuerpo)``."""
 
     def stop(self) -> tuple[int, dict]:
         """Detiene la reproducción. Devuelve ``(código HTTP, cuerpo)``."""
@@ -189,14 +238,14 @@ class RemoteServer:
                 elif path == "/api/status":
                     ok, res = self._call(lambda: server._backend.get_status())
                     self._reply(ok, res if not ok else {"ok": True, **res})
-                elif path in ("/api/play", "/api/stop"):
+                elif path in ("/api/play", "/api/stop", "/api/streams"):
                     self._send_json(*_error(405, "method_not_allowed", "Método no permitido."))
                 else:
                     self._send_json(*_error(404, "not_found", "Ruta no encontrada."))
 
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
-                if path not in ("/api/play", "/api/stop"):
+                if path not in ("/api/play", "/api/stop", "/api/streams"):
                     if path in ("/", "/api/matches", "/api/status"):
                         self._send_json(*_error(405, "method_not_allowed", "Método no permitido."))
                     else:
@@ -241,9 +290,22 @@ class RemoteServer:
                         400, "bad_request", "Falta 'id' (texto de hasta 120 caracteres)."
                     ))
                     return
-                ok, res = self._call(lambda: server._backend.play(mid))
+                if path == "/api/streams":
+                    refresh = bool(data.get("refresh", False))
+                    ok, res = self._call(lambda: server._backend.streams(mid, refresh))
+                    self._reply_pair(ok, res)
+                    return
+                index = data.get("index")
+                if index is not None and (
+                    isinstance(index, bool) or not isinstance(index, int)
+                    or not 0 <= index <= MAX_STREAM_INDEX
+                ):
+                    self._send_json(*_error(
+                        400, "bad_request", f"'index' debe ser un entero entre 0 y {MAX_STREAM_INDEX}."
+                    ))
+                    return
+                ok, res = self._call(lambda: server._backend.play(mid, index))
                 self._reply_pair(ok, res)
-
             def _reply_pair(self, ok: bool, res: Any) -> None:
                 """Responde con el ``(código, cuerpo)`` del backend o del error de ``_call``."""
                 code, body = res

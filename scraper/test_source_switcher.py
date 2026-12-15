@@ -115,6 +115,27 @@ class SourceSwitcherTests(unittest.TestCase):
         sw.next()
         self.assertEqual(sw.index(), (2, 2))
 
+    def test_select_salta_a_cualquier_fuente(self) -> None:
+        sw = SourceSwitcher([_stream("a", 1080), _stream("b", 720), _stream("c", 480)], max_height=1080)
+        self.assertEqual([s.source for s in sw.streams()], ["a", "b", "c"])
+        self.assertEqual(sw.select(2).source, "c")
+        self.assertEqual(sw.index(), (3, 3))
+        self.assertEqual(sw.select(0).source, "a")  # también hacia atrás
+        self.assertEqual(sw.index(), (1, 3))
+        self.assertTrue(sw.has_next())
+
+    def test_select_fuera_de_rango_no_cambia_posicion(self) -> None:
+        sw = SourceSwitcher([_stream("a", 1080), _stream("b", 720)], max_height=1080)
+        sw.select(1)
+        self.assertIsNone(sw.select(2))
+        self.assertIsNone(sw.select(-1))
+        self.assertEqual(sw.current().source, "b")
+
+    def test_streams_devuelve_copia(self) -> None:
+        sw = SourceSwitcher([_stream("a", 1080)], max_height=1080)
+        sw.streams().clear()
+        self.assertEqual(len(sw.streams()), 1)
+
     def test_un_solo_stream_no_tiene_siguiente(self) -> None:
         streams = [_stream("A", 1080)]
         sw = SourceSwitcher(streams, 1080)

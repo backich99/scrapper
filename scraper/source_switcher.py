@@ -107,6 +107,22 @@ class SourceSwitcher:
             return self._ordered[self._pos]
         return None
 
+    def streams(self) -> list[Stream]:
+        """Copia de la lista ordenada de fuentes (para mostrarlas todas al usuario)."""
+        return list(self._ordered)
+
+    def select(self, index: int) -> Stream | None:
+        """Salta directamente a la fuente ``index`` (base 0) y la devuelve.
+
+        Permite elegir cualquier fuente (también hacia atrás) sin recorrerlas en
+        orden. Devuelve ``None`` y no cambia la posición si ``index`` está fuera
+        de rango.
+        """
+        if not 0 <= index < len(self._ordered):
+            return None
+        self._pos = index
+        return self._ordered[index]
+
     def has_next(self) -> bool:
         """Indica si queda al menos una fuente después de la actual."""
         return self._pos + 1 < len(self._ordered)
