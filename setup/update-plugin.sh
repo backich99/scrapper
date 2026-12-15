@@ -119,11 +119,13 @@ fi
 # Ejecuta git en el SUBMÓDULO como el dueño del repo cuando corremos como root;
 # si ya somos ese usuario (o no somos root), ejecuta directo. Evita "dubious
 # ownership" y objetos propiedad de root.
+# Identidad para los commits de merge (la Pi no tiene user.name/email configurados).
+GIT_ID=(-c user.name="plugin-updater" -c user.email="plugin-updater@localhost")
 run_git_sub() {
     if [[ "$(id -u)" -eq 0 && "$TARGET_USER" != "root" ]]; then
-        sudo -u "$TARGET_USER" git -C "$SUBMODULE_DIR" "$@"
+        sudo -u "$TARGET_USER" git "${GIT_ID[@]}" -C "$SUBMODULE_DIR" "$@"
     else
-        git -C "$SUBMODULE_DIR" "$@"
+        git "${GIT_ID[@]}" -C "$SUBMODULE_DIR" "$@"
     fi
 }
 
