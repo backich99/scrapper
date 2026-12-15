@@ -224,33 +224,41 @@ if [[ -z "$UPSTREAM_REV" ]]; then
     exit 1
 fi
 
+STAMP_FILE="$SUBMODULE_DIR/.built-commit"
+BUILT_REV="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+ALREADY_MERGED=0
 if [[ -n "$SUB_BEFORE" ]] && run_git_sub merge-base --is-ancestor "$UPSTREAM_REV" "$SUB_BEFORE"; then
-    log "El plugin ya está al día con $UPSTREAM/$BRANCH; no hay nada que integrar."
-    clear_pending
-    exit 0
+    ALREADY_MERGED=1
+    if [[ "$BUILT_REV" == "$SUB_BEFORE" ]]; then
+        log "El plugin ya está al día con $UPSTREAM/$BRANCH y construido; no hay nada que hacer."
+        clear_pending
+        exit 0
+    fi
+    log "El código ya está integrado pero dist/ no corresponde a este commit; se reconstruye."
 fi
-
 # --- 3. git merge --ff-only upstream/main (R2.1) ----------------------------
 # ff-only por seguridad: si la historia del fork divergió del upstream, abortamos
 # sin dejar el submódulo a medias (ni merges de conflicto a resolver a ciegas).
 # La alternativa documentada sería un rebase controlado del fork sobre upstream,
 # pero eso reescribe historia y exige revisión manual; preferimos fallar claro.
-log "Integrando $UPSTREAM/$BRANCH en el submódulo ..."
-if ! run_git_sub merge --ff-only "$UPSTREAM/$BRANCH"; then
-    log "No es fast-forward (el fork tiene commits propios); se intenta un merge normal."
-    if ! run_git_sub merge --no-edit "$UPSTREAM/$BRANCH"; then
-        # El fork se trata como un espejo de upstream (no guarda cambios propios
-        # que valga la pena conservar): ante conflictos, el árbol resultante es
-        # el de upstream, pero se conserva la historia con un commit de merge.
-        warn "conflictos al integrar; se resuelve a favor de $UPSTREAM/$BRANCH."
-        run_git_sub merge --abort >/dev/null 2>&1 || true
-        run_git_sub merge --no-commit --no-ff "$UPSTREAM/$BRANCH" >/dev/null 2>&1 || true
-        if ! run_git_sub read-tree -u --reset "$UPSTREAM/$BRANCH" \
-           || ! run_git_sub commit -q --no-edit -m "Merge $UPSTREAM/$BRANCH (resuelto a favor de upstream)"; then
-            err "no se pudo resolver el merge; se conserva el estado anterior."
+if [[ "$ALREADY_MERGED" -eq 0 ]]; then
+    log "Integrando $UPSTREAM/$BRANCH en el submódulo ..."
+    if ! run_git_sub merge --ff-only "$UPSTREAM/$BRANCH"; then
+        log "No es fast-forward (el fork tiene commits propios); se intenta un merge normal."
+        if ! run_git_sub merge --no-edit "$UPSTREAM/$BRANCH"; then
+            # El fork se trata como un espejo de upstream (no guarda cambios propios
+            # que valga la pena conservar): ante conflictos, el árbol resultante es
+            # el de upstream, pero se conserva la historia con un commit de merge.
+            warn "conflictos al integrar; se resuelve a favor de $UPSTREAM/$BRANCH."
             run_git_sub merge --abort >/dev/null 2>&1 || true
-            run_git_sub reset --hard "$SUB_BEFORE" >/dev/null 2>&1 || true
-            exit 1
+            run_git_sub merge --no-commit --no-ff "$UPSTREAM/$BRANCH" >/dev/null 2>&1 || true
+            if ! run_git_sub read-tree -u --reset "$UPSTREAM/$BRANCH" \
+               || ! run_git_sub commit -q --no-edit -m "Merge $UPSTREAM/$BRANCH (resuelto a favor de upstream)"; then
+                err "no se pudo resolver el merge; se conserva el estado anterior."
+                run_git_sub merge --abort >/dev/null 2>&1 || true
+                run_git_sub reset --hard "$SUB_BEFORE" >/dev/null 2>&1 || true
+                exit 1
+            fi
         fi
     fi
 fi
@@ -288,12 +296,14 @@ fi
 # El 'prebuild' de upstream aborta el build si la base de zonas horarias de Node
 # difiere de su referencia (en esta Pi sólo falla Cuba/La Habana, irrelevante
 # para NFL). Lo ejecutamos como AVISO y construimos sin ese hook bloqueante.
+# OJO: 'build' de upstream escribe en dist.next (su despliegue); plugin.service
+# ejecuta dist/index.js, que genera 'build:local'.
 if ! ( cd "$SUBMODULE_DIR" && node scripts/check-timezone-runtime.cjs >/dev/null 2>&1 ); then
     warn "el check de zonas horarias de Node reporta diferencias (tzdata de Node desactualizada); se continúa."
 fi
-log "Reconstruyendo el plugin (npm run build, incluye WASM) ..."
-if ! run_npm_sub run build --ignore-scripts; then
-    err "'npm run build' falló en el submódulo."
+log "Reconstruyendo el plugin (npm run build:local -> dist/, incluye WASM) ..."
+if ! run_npm_sub run build:local --ignore-scripts; then
+    err "'npm run build:local' falló en el submódulo."
     rollback; exit 1
 fi
 # --- 6. Puntero del submódulo en el repo raíz --------------------------------
@@ -327,6 +337,7 @@ else
     log "El plugin responde correctamente."
 fi
 rm -rf "$DIST_BAK"
+echo "$SUB_AFTER" > "$STAMP_FILE" 2>/dev/null || true
 # --- 8. Limpiar la marca PENDING del plugin ---------------------------------
 clear_pending
 
