@@ -237,9 +237,19 @@ log "Integrando $UPSTREAM/$BRANCH en el submódulo ..."
 if ! run_git_sub merge --ff-only "$UPSTREAM/$BRANCH"; then
     log "No es fast-forward (el fork tiene commits propios); se intenta un merge normal."
     if ! run_git_sub merge --no-edit "$UPSTREAM/$BRANCH"; then
-        err "el merge de $UPSTREAM/$BRANCH tiene conflictos; se cancela y se conserva el estado anterior."
+        # El fork se trata como un espejo de upstream (no guarda cambios propios
+        # que valga la pena conservar): ante conflictos, el árbol resultante es
+        # el de upstream, pero se conserva la historia con un commit de merge.
+        warn "conflictos al integrar; se resuelve a favor de $UPSTREAM/$BRANCH."
         run_git_sub merge --abort >/dev/null 2>&1 || true
-        exit 1
+        run_git_sub merge --no-commit --no-ff "$UPSTREAM/$BRANCH" >/dev/null 2>&1 || true
+        if ! run_git_sub read-tree -u --reset "$UPSTREAM/$BRANCH" \
+           || ! run_git_sub commit -q --no-edit -m "Merge $UPSTREAM/$BRANCH (resuelto a favor de upstream)"; then
+            err "no se pudo resolver el merge; se conserva el estado anterior."
+            run_git_sub merge --abort >/dev/null 2>&1 || true
+            run_git_sub reset --hard "$SUB_BEFORE" >/dev/null 2>&1 || true
+            exit 1
+        fi
     fi
 fi
 SUB_AFTER="$(run_git_sub rev-parse HEAD 2>/dev/null || true)"
